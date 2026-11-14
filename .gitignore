@@ -1,0 +1,24 @@
+# Virtual environment
+venv/
+env/
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temporary outputs & screenshots
+*.jpg
+*.png
+*.jpeg
+hasil_deteksi.jpg
+screenshot_*.jpg
+
+# Cloned YOLOv5 repository (diunduh lewat git clone saat instalasi)
+yolov5/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

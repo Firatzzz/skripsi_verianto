@@ -1,0 +1,34 @@
+# ============================================================
+# REQUIREMENTS - RASPBERRY PI 4
+# Sistem Deteksi Lokal YOLOv5 + Arduino Mega
+# ============================================================
+#
+# CATATAN PENTING:
+# PyTorch untuk Raspberry Pi 4 (ARM64) harus diinstal secara
+# manual. Lihat PANDUAN_INSTALASI.md untuk langkah lengkap.
+#
+# Cara install:
+#   pip3 install -r requirements_rpi.txt
+# ============================================================
+
+# --- Dependensi Utama ---
+opencv-python>=4.5.0
+pyserial>=3.5
+numpy>=1.21.0
+Pillow>=8.0.0
+
+# --- Dependensi YOLOv5 ---
+# torch dan torchvision diinstal manual untuk ARM64
+# (lihat PANDUAN_INSTALASI.md)
+matplotlib>=3.3.0
+seaborn>=0.11.0
+pandas>=1.3.0
+pyyaml>=5.4.0
+tqdm>=4.60.0
+scipy>=1.7.0
+requests>=2.25.0
+psutil>=5.8.0
+
+# --- Opsional (untuk export model) ---
+# onnx>=1.10.0
+# onnxruntime>=1.10.0
