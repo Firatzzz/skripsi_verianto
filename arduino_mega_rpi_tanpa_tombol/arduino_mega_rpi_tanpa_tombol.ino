@@ -137,6 +137,13 @@ void kirimStatusJSON(const char* evt) {
   }
   Serial.print(']');
 
+  Serial.print(F(",\"led\":["));
+  for (byte i = 0; i < JUMLAH_US; i++) {
+    if (i > 0) Serial.print(',');
+    Serial.print((!sistemAman && usTerdeteksi[i]) ? 1 : 0);
+  }
+  Serial.print(']');
+
   Serial.print(F(",\"st\":["));
   for (byte i = 0; i < JUMLAH; i++) {
     if (i > 0) Serial.print(',');
@@ -329,7 +336,13 @@ void kosongkanAntrian() {
 void jalankanAntrianFIFO() {
   // Semua sensor IR tetap dibaca dan didebounce kontinu
   for (byte i = 0; i < JUMLAH; i++) {
-    perbarui(ir[i], DEBOUNCE_IR_MS);
+    bool berubahIR = perbarui(ir[i], DEBOUNCE_IR_MS);
+    if (berubahIR && ir[i].stabil == LOW) {
+      bool akanLangsungMaju = (sistemAman && kodeAktif == (i + 1) && status[i] == MENUNGGU_IR);
+      if (!akanLangsungMaju) {
+        kirimEventKanal(i, "IR_ADA");
+      }
+    }
   }
 
   // Jika ada halangan ultrasonik, sistem tidak dijalankan
@@ -440,6 +453,23 @@ void prosesPerintahSerial(char* cmd) {
   }
   if (strncmp(cmd, "PILIH:", 6) == 0 && cmd[6] >= '1' && cmd[6] <= '3') {
     terimaKodeDeteksi((byte)(cmd[6] - '0'));
+    return;
+  }
+
+  // Format uji langsung aktuator: "TES:<1-3>" (tanpa tunggu IR, hanya saat aman & idle)
+  if (strncmp(cmd, "TES:", 4) == 0 && cmd[4] >= '1' && cmd[4] <= '3') {
+    byte kode = (byte)(cmd[4] - '0');
+    byte idx = kode - 1;
+    if (!sistemAman) {
+      kirimEventKanal(idx, "TOLAK_TIDAK_AMAN");
+    } else if (kodeAktif == 0 && status[idx] == SIAGA) {
+      kodeAktif = kode;
+      durasiKembali[idx] = WAKTU_KEMBALI_MS[idx];
+      gantiStatus(idx, MAJU, PWM_MAJU[idx]);
+      kirimEventKanal(idx, "TES_MAJU");
+    } else {
+      kirimEventKanal(idx, "SIBUK");
+    }
     return;
   }
 

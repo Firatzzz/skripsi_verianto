@@ -31,6 +31,7 @@ Tombol Keyboard (saat jendela OpenCV aktif):
   1 = Uji masukkan Kode 1 (ORGANIK) ke antrian FIFO
   2 = Uji masukkan Kode 2 (ANORGANIK) ke antrian FIFO
   3 = Uji masukkan Kode 3 (KERTAS) ke antrian FIFO
+  4/5/6 = Uji gerakkan Servo 1/2/3 langsung (tanpa tunggu IR)
   r / b = Reset / kosongkan antrian FIFO Arduino
 ============================================================
 """
@@ -90,6 +91,11 @@ FRAME_KONFIRMASI = 3             # Jumlah frame stabil sebelum kirim kode ke ant
 FRAME_KOSONG_RESET = 3           # Jumlah frame kosong agar barang berikutnya bisa dikirim
 COOLDOWN_ITEM_SAMA_DETIK = 3.0   # Jeda jika barang yang sama diam di depan kamera
 JARAK_PENGAMAN_CM = 5.0          # Harus sesuai JARAK_DETEKSI di Arduino (5.0 cm)
+
+# --- Serial Monitor di Shell Thonny ---
+TAMPILKAN_SERIAL_MONITOR = True      # True = tampilkan data sensor/aktuator di Shell Thonny
+INTERVAL_SERIAL_MONITOR_DETIK = 0.75 # Interval cetak berkala di Shell Thonny (detik)
+TAMPILKAN_JSON_MENTAH = False        # True = ikut tampilkan baris JSON mentah dari Arduino
 
 # --- Pemetaan Kategori Sampah ke Kode Arduino ---
 #   1 = ORGANIK   -> Servo 1 & IR 1
@@ -225,11 +231,14 @@ class ArduinoKomunikasi:
         self.terhubung = False
         self.port_aktif = "-"
         self.riwayat_event = deque(maxlen=6)
+        self._waktu_print_monitor = 0.0
+        self._kunci_monitor_terakhir = None
         self.status = {
             "aman": 0,
             "relay": 0,
             "u": [-1.0, -1.0, -1.0],
             "ir": [0, 0, 0],
+            "led": [0, 0, 0],
             "st": ["SIAGA", "SIAGA", "SIAGA"],
             "aktif": 0,
             "antrian": [],
@@ -299,7 +308,50 @@ class ArduinoKomunikasi:
                 self._ser = None
             self.terhubung = False
 
+    def _cetak_serial_monitor(self, snapshot, evt):
+        if not TAMPILKAN_SERIAL_MONITOR:
+            return
+
+        sekarang = time.time()
+        kunci = (
+            snapshot["aman"],
+            snapshot["relay"],
+            tuple(snapshot["ir"]),
+            tuple(snapshot["led"]),
+            tuple(snapshot["st"]),
+            snapshot["aktif"],
+            tuple(snapshot["antrian"]),
+        )
+        berubah = (kunci != self._kunci_monitor_terakhir) or bool(evt)
+        lewat_interval = (sekarang - self._waktu_print_monitor) >= INTERVAL_SERIAL_MONITOR_DETIK
+
+        if not (berubah or lewat_interval):
+            return
+
+        self._kunci_monitor_terakhir = kunci
+        self._waktu_print_monitor = sekarang
+
+        waktu_str = datetime.now().strftime("%H:%M:%S")
+        us_txt = ", ".join(
+            ">50" if x < 0 else (f"{x:.1f}!" if x <= JARAK_PENGAMAN_CM else f"{x:.1f}")
+            for x in snapshot["u"]
+        )
+        aman_txt = "YA" if snapshot["aman"] == 1 else "TIDAK(HALANGAN)"
+        relay_txt = "NYALA" if snapshot["relay"] == 1 else "MATI"
+        evt_txt = f" | EVT={evt}" if evt else ""
+
+        print(
+            f"[{waktu_str}] AMAN={aman_txt} | RELAY={relay_txt} | "
+            f"US=[{us_txt}]cm | LED={snapshot['led']} | IR={snapshot['ir']} | "
+            f"Aktif={snapshot['aktif']} | Antri={snapshot['antrian']} | "
+            f"Servo={snapshot['st']}{evt_txt}",
+            flush=True,
+        )
+
     def _proses_baris_json(self, baris):
+        if TAMPILKAN_JSON_MENTAH:
+            print(f"[RAW] {baris}", flush=True)
+
         try:
             data = json.loads(baris)
         except json.JSONDecodeError:
@@ -313,6 +365,13 @@ class ArduinoKomunikasi:
                 self.status["u"] = [float(x) for x in data["u"]]
             if isinstance(data.get("ir"), list) and len(data["ir"]) == 3:
                 self.status["ir"] = [int(x) for x in data["ir"]]
+            if isinstance(data.get("led"), list) and len(data["led"]) == 3:
+                self.status["led"] = [int(x) for x in data["led"]]
+            else:
+                self.status["led"] = [
+                    1 if (self.status["aman"] == 0 and 0 < x <= JARAK_PENGAMAN_CM) else 0
+                    for x in self.status["u"]
+                ]
             if isinstance(data.get("st"), list) and len(data["st"]) == 3:
                 self.status["st"] = [str(x) for x in data["st"]]
             self.status["aktif"] = int(data.get("aktif", 0))
@@ -322,13 +381,11 @@ class ArduinoKomunikasi:
             self.status["terakhir_update"] = time.time()
             snapshot = self._salin_status_tanpa_lock()
 
+        self._cetak_serial_monitor(snapshot, evt)
+
         if evt:
             waktu_str = datetime.now().strftime("%H:%M:%S")
             self.riwayat_event.appendleft(f"{waktu_str} {evt}")
-            print(
-                f"[ARDUINO] Event: {evt} | aman={snapshot['aman']} relay={snapshot['relay']} "
-                f"aktif={snapshot['aktif']} antrian={snapshot['antrian']}"
-            )
             if self.pencatat:
                 self.pencatat.tulis(
                     sumber="EVENT_ARDUINO",
@@ -353,6 +410,8 @@ class ArduinoKomunikasi:
                 if baris:
                     if baris.startswith("{") and baris.endswith("}"):
                         self._proses_baris_json(baris)
+                    else:
+                        print(f"[SERIAL MSG] {baris}", flush=True)
                 else:
                     time.sleep(0.02)
 
@@ -377,6 +436,7 @@ class ArduinoKomunikasi:
             "relay": self.status["relay"],
             "u": list(self.status["u"]),
             "ir": list(self.status["ir"]),
+            "led": list(self.status["led"]),
             "st": list(self.status["st"]),
             "aktif": self.status["aktif"],
             "antrian": list(self.status["antrian"]),
@@ -641,8 +701,8 @@ def gambar_hud(frame, status_ard, terhubung, fps, jumlah_kat, pesan_terakhir, ev
 
     cv2.putText(frame, f"Status: {pesan_terakhir}", (10, tinggi - 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, WARNA_PUTIH, 1)
-    cv2.putText(frame, "q=Keluar  s=Screenshot  1/2/3=TesAntri(Org/Anorg/Kertas)  r=ResetAntrian",
-                (10, tinggi - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.38, WARNA_KUNING, 1)
+    cv2.putText(frame, "q=Keluar  s=Shot  1/2/3=AntriFIFO  4/5/6=TesServoLangsung  r=Reset",
+                (10, tinggi - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.37, WARNA_KUNING, 1)
 
 
 # ============================================================
@@ -797,6 +857,11 @@ def main():
                         sumber="MANUAL_RPI",
                     )
                     pesan_terakhir = f"Tes antri: {info}"
+                elif tombol in (ord("4"), ord("5"), ord("6")):
+                    k = int(chr(tombol)) - 3
+                    ok = arduino.kirim_perintah(f"TES:{k}")
+                    pesan_terakhir = f"Tes servo langsung: TES:{k}" if ok else "Gagal kirim TES (offline)"
+                    print(f"[MANUAL] Kirim TES:{k} (gerak langsung servo {k} tanpa tunggu IR)", flush=True)
                 elif tombol in (ord("r"), ord("R"), ord("b"), ord("B")):
                     arduino.kirim_perintah("RESET")
                     pesan_terakhir = "Kirim RESET antrian FIFO"
