@@ -2,36 +2,36 @@
 # -*- coding: utf-8 -*-
 """
 ============================================================
-SISTEM DETEKSI SAMPAH & KOMUNIKASI ARDUINO MEGA <-> RASPBERRY PI 4
+SISTEM DETEKSI SAMPAH & ANTRIAN FIFO ARDUINO MEGA <-> RASPBERRY PI 4
 ============================================================
-Terintegrasi dengan firmware: arduino_mega_rpi.ino
-(berdasarkan sketch_dec17a.ino)
+Terintegrasi dengan: arduino_mega_rpi_tanpa_tombol.ino
 
-Alur Sistem:
-  1. Raspberry Pi 4 menjalankan YOLOv5 Nano (best.pt) pada USB Webcam
-     dan mengelompokkan sampah menjadi 3 kategori:
-       - Kanal 1 : ANORGANIK (Botol Plastik, Gelas Plastik, Kaleng Minuman, Kemasan Karton)
-       - Kanal 2 : ORGANIK   (Kulit Jeruk, Kulit Pisang, Sisa Apel, Sisa Tempe)
-       - Kanal 3 : KERTAS    (Kertas Buram, Kertas Coklat, Kertas Putih)
-  2. Jika deteksi stabil (>= FRAME_KONFIRMASI) & Arduino dalam kondisi AMAN:
-       - Mode "PILIH" (default, sesuai sketch_dec17a.ino):
-         RPi mengirim "PILIH:<kanal>:<label>\n" -> LED kanal menyala,
-         menunggu sensor IR E18-D80NK maksimal 5 detik lalu servo 360°
-         mendorong (MAJU -> TUNGGU -> KEMBALI).
-       - Mode "GERAK":
-         RPi mengirim "GERAK:<kanal>:<label>\n" -> servo 360° langsung
-         bekerja tanpa menunggu IR.
-  3. Arduino Mega secara kontinu mengirim data sensor & status pergerakan
-     (HC-SR04 x3, IR E18-D80NK x3, Tombol x3, Status Servo x3, Relay/Keamanan)
-     dalam format JSON ke Raspberry Pi 4.
-  4. Tombol fisik di Arduino Mega tetap berfungsi paralel dengan deteksi RPi4.
+Alur Kerja Sistem:
+  1. Arduino Mega memeriksa 3 sensor ultrasonik HC-SR04 terlebih dahulu:
+       - Jika ada sensor ultrasonik mendeteksi benda <= 5.0 cm:
+         * Relay MATI (konveyor berhenti), sistem tidak dijalankan.
+         * LED 1/2/3 menyala sesuai sensor ultrasonik yang mendeteksi.
+       - Jika ketiga sensor ultrasonik aman (kosong):
+         * Semua LED MATI, Relay NYALA (konveyor berjalan).
+  2. Saat konveyor berjalan (aman == 1 dan relay == 1):
+       - Webcam pada Raspberry Pi 4 menjalankan YOLOv5n custom (best.pt).
+       - Hasil deteksi dikirim ke Arduino Mega melalui USB serial:
+           Kode 1 = ORGANIK   (Servo 1 & IR 1)
+           Kode 2 = ANORGANIK (Servo 2 & IR 2)
+           Kode 3 = KERTAS    (Servo 3 & IR 3)
+  3. Arduino Mega menyimpan semua kode masuk dalam antrian FIFO
+     (First-In, First-Out / Pertama Masuk, Pertama Dilayani):
+       - Contoh masuk 2 -> 1 -> 3:
+         Sistem melayani Kode 2 terlebih dahulu (tunggu IR 2 -> Servo 2),
+         lalu Kode 1 (tunggu IR 1 -> Servo 1), lalu Kode 3 (tunggu IR 3 -> Servo 3).
 
 Tombol Keyboard (saat jendela OpenCV aktif):
   q = Keluar
   s = Simpan screenshot
-  m = Ganti mode aksi (PILIH [Tunggu IR] <-> GERAK [Langsung Servo])
-  1/2/3 = Uji kirim perintah manual ke Kanal 1 / 2 / 3
-  b = Batalkan status MENUNGGU_IR pada semua kanal
+  1 = Uji masukkan Kode 1 (ORGANIK) ke antrian FIFO
+  2 = Uji masukkan Kode 2 (ANORGANIK) ke antrian FIFO
+  3 = Uji masukkan Kode 3 (KERTAS) ke antrian FIFO
+  r / b = Reset / kosongkan antrian FIFO Arduino
 ============================================================
 """
 
@@ -72,7 +72,7 @@ if not hasattr(pathlib, '_local'):
 
 # --- Konfigurasi Serial Arduino Mega ---
 PORT_SERIAL = None               # None = deteksi otomatis, atau isi misal "/dev/ttyACM0"
-BAUD_RATE = 115200               # Harus sama dengan arduino_mega_rpi.ino
+BAUD_RATE = 115200               # Harus sama dengan Arduino
 
 # --- Konfigurasi Kamera & YOLOv5 ---
 LEBAR_FRAME = 640
@@ -85,31 +85,34 @@ YOLOV5_DIR = os.path.join(DIR_SEKARANG, "yolov5")
 MODEL_PATH = os.path.join(DIR_SEKARANG, "best.pt")
 FILE_LOG_CSV = os.path.join(DIR_SEKARANG, "log_deteksi_pergerakan.csv")
 
-# --- Konfigurasi Logika Pengiriman Perintah ---
-MODE_AKSI_AWAL = "PILIH"         # "PILIH" (tunggu IR 5s) atau "GERAK" (langsung servo)
-FRAME_KONFIRMASI = 3             # Jumlah frame berturut-turut sebelum kirim perintah
-COOLDOWN_PERINTAH_DETIK = 2.0    # Jeda minimum kirim ulang ke kanal yang sama
+# --- Konfigurasi Deteksi & Pengiriman ke Antrian FIFO ---
+FRAME_KONFIRMASI = 3             # Jumlah frame stabil sebelum kirim kode ke antrian
+FRAME_KOSONG_RESET = 3           # Jumlah frame kosong agar barang berikutnya bisa dikirim
+COOLDOWN_ITEM_SAMA_DETIK = 3.0   # Jeda jika barang yang sama diam di depan kamera
 JARAK_PENGAMAN_CM = 5.0          # Harus sesuai JARAK_DETEKSI di Arduino (5.0 cm)
 
-# --- Pemetaan Kategori Sampah ke Kanal Arduino (1, 2, 3) ---
-KATEGORI_KE_KANAL = {
-    "ANORGANIK": 1,
-    "ORGANIK": 2,
+# --- Pemetaan Kategori Sampah ke Kode Arduino ---
+#   1 = ORGANIK   -> Servo 1 & IR 1
+#   2 = ANORGANIK -> Servo 2 & IR 2
+#   3 = KERTAS    -> Servo 3 & IR 3
+KATEGORI_KE_KODE = {
+    "ORGANIK": 1,
+    "ANORGANIK": 2,
     "KERTAS": 3,
 }
-NAMA_KANAL = {1: "ANORGANIK", 2: "ORGANIK", 3: "KERTAS"}
+NAMA_KODE = {1: "ORGANIK", 2: "ANORGANIK", 3: "KERTAS"}
 
-KATEGORI_ANORGANIK = [
-    "Botol Plastik",
-    "Gelas Plastik",
-    "Kaleng Minuman",
-    "Kemasan Karton",
-]
 KATEGORI_ORGANIK = [
     "Kulit Jeruk",
     "Kulit Pisang",
     "Sisa Apel",
     "Sisa Tempe",
+]
+KATEGORI_ANORGANIK = [
+    "Botol Plastik",
+    "Gelas Plastik",
+    "Kaleng Minuman",
+    "Kemasan Karton",
 ]
 KATEGORI_KERTAS = [
     "Kertas Buram",
@@ -132,10 +135,10 @@ WARNA_HIJAU     = (0, 255, 0)
 
 def klasifikasi_sampah(nama_label):
     """Mengelompokkan label YOLOv5 ke kategori sampah dan warna bounding box."""
-    if nama_label in KATEGORI_ANORGANIK:
-        return "ANORGANIK", WARNA_ANORGANIK
     if nama_label in KATEGORI_ORGANIK:
         return "ORGANIK", WARNA_ORGANIK
+    if nama_label in KATEGORI_ANORGANIK:
+        return "ANORGANIK", WARNA_ANORGANIK
     if nama_label in KATEGORI_KERTAS:
         return "KERTAS", WARNA_KERTAS
     return "LAINNYA", WARNA_DEFAULT
@@ -145,12 +148,13 @@ def klasifikasi_sampah(nama_label):
 # PENCATAT LOG CSV
 # ============================================================
 class PencatatLog:
-    """Menyimpan riwayat deteksi RPi dan pergerakan/event Arduino ke CSV."""
+    """Menyimpan riwayat deteksi RPi dan antrian/pergerakan Arduino ke CSV."""
 
     HEADER = [
-        "waktu", "sumber", "kanal", "kategori", "label",
-        "confidence", "perintah", "event_arduino", "aman",
-        "u1_cm", "u2_cm", "u3_cm", "ir1", "ir2", "ir3", "st1", "st2", "st3"
+        "waktu", "sumber", "kode", "kategori", "label",
+        "confidence", "event_arduino", "aman", "relay",
+        "aktif", "antrian", "u1_cm", "u2_cm", "u3_cm",
+        "ir1", "ir2", "ir3", "st1", "st2", "st3"
     ]
 
     def __init__(self, path_csv):
@@ -163,23 +167,26 @@ class PencatatLog:
             with open(self.path_csv, "w", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow(self.HEADER)
 
-    def tulis(self, sumber, kanal="", kategori="", label="", confidence="",
-              perintah="", event_arduino="", status_arduino=None):
+    def tulis(self, sumber, kode="", kategori="", label="", confidence="",
+              event_arduino="", status_arduino=None):
         st = status_arduino or {}
         u = st.get("u", [-1.0, -1.0, -1.0])
         ir = st.get("ir", [0, 0, 0])
         servo_st = st.get("st", ["-", "-", "-"])
+        antrian = st.get("antrian", [])
 
         baris = [
             datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
             sumber,
-            kanal,
+            kode,
             kategori,
             label,
             f"{confidence:.2f}" if isinstance(confidence, float) else confidence,
-            perintah,
             event_arduino,
             st.get("aman", ""),
+            st.get("relay", ""),
+            st.get("aktif", ""),
+            ",".join(str(x) for x in antrian),
             u[0] if len(u) > 0 else "",
             u[1] if len(u) > 1 else "",
             u[2] if len(u) > 2 else "",
@@ -202,7 +209,7 @@ class PencatatLog:
 # KOMUNIKASI SERIAL ARDUINO MEGA <-> RASPBERRY PI 4
 # ============================================================
 class ArduinoKomunikasi:
-    """Mengelola koneksi serial, pembacaan telemetri JSON, dan pengiriman perintah."""
+    """Mengelola koneksi serial, pembacaan telemetri JSON, dan pengiriman kode FIFO."""
 
     def __init__(self, port=None, baudrate=115200, pencatat=None):
         self.port_konfig = port
@@ -223,8 +230,9 @@ class ArduinoKomunikasi:
             "relay": 0,
             "u": [-1.0, -1.0, -1.0],
             "ir": [0, 0, 0],
-            "btn": [0, 0, 0],
             "st": ["SIAGA", "SIAGA", "SIAGA"],
+            "aktif": 0,
+            "antrian": [],
             "evt": "",
             "terakhir_update": 0.0,
         }
@@ -305,10 +313,11 @@ class ArduinoKomunikasi:
                 self.status["u"] = [float(x) for x in data["u"]]
             if isinstance(data.get("ir"), list) and len(data["ir"]) == 3:
                 self.status["ir"] = [int(x) for x in data["ir"]]
-            if isinstance(data.get("btn"), list) and len(data["btn"]) == 3:
-                self.status["btn"] = [int(x) for x in data["btn"]]
             if isinstance(data.get("st"), list) and len(data["st"]) == 3:
                 self.status["st"] = [str(x) for x in data["st"]]
+            self.status["aktif"] = int(data.get("aktif", 0))
+            if isinstance(data.get("antrian"), list):
+                self.status["antrian"] = [int(x) for x in data["antrian"]]
             self.status["evt"] = evt
             self.status["terakhir_update"] = time.time()
             snapshot = self._salin_status_tanpa_lock()
@@ -316,7 +325,10 @@ class ArduinoKomunikasi:
         if evt:
             waktu_str = datetime.now().strftime("%H:%M:%S")
             self.riwayat_event.appendleft(f"{waktu_str} {evt}")
-            print(f"[ARDUINO] Event: {evt} | aman={snapshot['aman']} st={snapshot['st']} ir={snapshot['ir']}")
+            print(
+                f"[ARDUINO] Event: {evt} | aman={snapshot['aman']} relay={snapshot['relay']} "
+                f"aktif={snapshot['aktif']} antrian={snapshot['antrian']}"
+            )
             if self.pencatat:
                 self.pencatat.tulis(
                     sumber="EVENT_ARDUINO",
@@ -365,8 +377,9 @@ class ArduinoKomunikasi:
             "relay": self.status["relay"],
             "u": list(self.status["u"]),
             "ir": list(self.status["ir"]),
-            "btn": list(self.status["btn"]),
             "st": list(self.status["st"]),
+            "aktif": self.status["aktif"],
+            "antrian": list(self.status["antrian"]),
             "evt": self.status["evt"],
             "terakhir_update": self.status["terakhir_update"],
         }
@@ -393,35 +406,28 @@ class ArduinoKomunikasi:
                 self.terhubung = False
                 return False
 
-    def kirim_aksi_kanal(self, kanal, mode="PILIH", label="", kategori="", confidence=0.0, sumber="DETEKSI_RPI"):
-        """Mengirim PILIH:<kanal> atau GERAK:<kanal> hanya jika aman & kanal SIAGA."""
+    def kirim_kode_deteksi(self, kode, label="", kategori="", confidence=0.0, sumber="DETEKSI_RPI"):
+        """Mengirim kode (1=Organik, 2=Anorganik, 3=Kertas) ke antrian FIFO Arduino."""
         st = self.ambil_status()
         if not self.terhubung:
             return False, "Arduino offline"
-        if st["aman"] != 1:
-            return False, "Sistem tidak aman (HC-SR04/inisialisasi)"
-        if st["st"][kanal - 1] != "SIAGA":
-            return False, f"Kanal {kanal} sedang {st['st'][kanal - 1]}"
+        if st["aman"] != 1 or st["relay"] != 1:
+            return False, "Sistem tidak aman (US terhalang / konveyor mati)"
 
-        perintah = f"{mode}:{kanal}"
-        if label:
-            # Ringkas agar tidak melebihi buffer 48 byte Arduino
-            perintah = f"{mode}:{kanal}:{label[:20]}"
-
+        perintah = str(kode)
         ok = self.kirim_perintah(perintah)
         if ok:
-            print(f"[KIRIM] -> {perintah} (Kanal {kanal} [{kategori}] {confidence:.0%})")
+            print(f"[KIRIM] -> Kode {kode} [{kategori}] ({label} {confidence:.0%})")
             if self.pencatat:
                 self.pencatat.tulis(
                     sumber=sumber,
-                    kanal=kanal,
+                    kode=kode,
                     kategori=kategori,
                     label=label,
                     confidence=confidence,
-                    perintah=perintah,
                     status_arduino=st,
                 )
-            return True, perintah
+            return True, f"Kode {kode} ({kategori})"
         return False, "Gagal tulis serial"
 
 
@@ -502,7 +508,7 @@ def muat_model_yolov5():
 def proses_hasil_deteksi(frame, hasil_deteksi, gambar=True):
     """Mengekstrak objek terdeteksi, menghitung kategori, dan menggambar bbox."""
     daftar_objek = []
-    jumlah_kategori = {"ANORGANIK": 0, "ORGANIK": 0, "KERTAS": 0}
+    jumlah_kategori = {"ORGANIK": 0, "ANORGANIK": 0, "KERTAS": 0}
     deteksi = hasil_deteksi.pandas().xyxy[0]
 
     for _, baris in deteksi.iterrows():
@@ -523,69 +529,86 @@ def proses_hasil_deteksi(frame, hasil_deteksi, gambar=True):
         })
 
         if gambar:
+            kode_txt = f"K{KATEGORI_KE_KODE[kategori]}" if kategori in KATEGORI_KE_KODE else "-"
             cv2.rectangle(frame, (x1, y1), (x2, y2), warna, 2)
-            teks = f"{nama_label} {conf:.0%} [{kategori}]"
-            (tw, th), _ = cv2.getTextSize(teks, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 2)
+            teks = f"{nama_label} {conf:.0%} [{kode_txt}:{kategori}]"
+            (tw, th), _ = cv2.getTextSize(teks, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 2)
             cv2.rectangle(frame, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), warna, -1)
             cv2.putText(frame, teks, (x1 + 3, max(th + 4, y1 - 4)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, WARNA_PUTIH, 1)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, WARNA_PUTIH, 1)
 
     return daftar_objek, jumlah_kategori
 
 
 def pilih_objek_terbaik(daftar_objek):
-    """Memilih objek valid dengan confidence tertinggi yang memiliki kanal tujuan."""
-    kandidat = [o for o in daftar_objek if o["kategori"] in KATEGORI_KE_KANAL]
+    """Memilih objek valid dengan confidence tertinggi yang memiliki kode tujuan."""
+    kandidat = [o for o in daftar_objek if o["kategori"] in KATEGORI_KE_KODE]
     if not kandidat:
         return None
     return max(kandidat, key=lambda o: o["confidence"])
 
 
-def gambar_hud(frame, status_ard, terhubung, mode_aksi, fps, jumlah_kat, pesan_terakhir, event_list):
-    """Menampilkan status sensor Arduino, keamanan, kanal servo, dan hasil deteksi."""
+def gambar_hud(frame, status_ard, terhubung, fps, jumlah_kat, pesan_terakhir, event_list):
+    """Menampilkan status sensor ultrasonik, LED, konveyor, antrian FIFO, dan servo."""
     tinggi, lebar = frame.shape[:2]
 
-    # --- Panel atas: Sensor & Status Arduino ---
+    # --- Panel atas ---
     overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (lebar, 132), WARNA_HITAM, -1)
-    cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
+    cv2.rectangle(overlay, (0, 0), (lebar, 152), WARNA_HITAM, -1)
+    cv2.addWeighted(overlay, 0.68, frame, 0.32, 0, frame)
 
     status_conn = "ARDUINO: OK" if terhubung else "ARDUINO: OFFLINE"
     warna_conn = WARNA_HIJAU if terhubung else WARNA_MERAH
-    cv2.putText(frame, status_conn, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.52, warna_conn, 2)
+    cv2.putText(frame, status_conn, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, warna_conn, 2)
 
     aman = status_ard["aman"] == 1
     relay_on = status_ard["relay"] == 1
-    teks_aman = f"KEAMANAN: {'AMAN' if aman else 'TERBLOKIR!'} | RELAY: {'NYALA' if relay_on else 'MATI'}"
-    warna_aman = WARNA_HIJAU if aman else WARNA_MERAH
-    cv2.putText(frame, teks_aman, (175, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, warna_aman, 2)
+    teks_aman = (
+        "AMAN | KONVEYOR: JALAN (RELAY ON)"
+        if (aman and relay_on)
+        else "TERHALANG! | KONVEYOR: BERHENTI (RELAY OFF)"
+    )
+    warna_aman = WARNA_HIJAU if (aman and relay_on) else WARNA_MERAH
+    cv2.putText(frame, teks_aman, (165, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, warna_aman, 2)
 
-    cv2.putText(frame, f"MODE: {mode_aksi}", (lebar - 145, 20),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, WARNA_KUNING, 2)
-
-    # Baris HC-SR04 (Pengaman)
+    # Baris Sensor Ultrasonik + Status LED (LED menyala sesuai US yang mendeteksi)
     us_vals = status_ard["u"]
     for idx in range(3):
         jarak = us_vals[idx]
         if jarak < 0:
-            txt_u = f"US{idx+1}: >50cm"
+            txt_u = f"US{idx+1}:>50cm(LED:OFF)"
             col_u = WARNA_HIJAU
         elif jarak <= JARAK_PENGAMAN_CM:
-            txt_u = f"US{idx+1}: {jarak:.1f}cm!"
+            txt_u = f"US{idx+1}:{jarak:.1f}cm(LED{idx+1}:ON!)"
             col_u = WARNA_MERAH
         else:
-            txt_u = f"US{idx+1}: {jarak:.1f}cm"
+            txt_u = f"US{idx+1}:{jarak:.1f}cm(LED:OFF)"
             col_u = WARNA_PUTIH
-        cv2.putText(frame, txt_u, (10 + idx * 145, 45),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, col_u, 1)
+        cv2.putText(frame, txt_u, (10 + idx * 210, 44),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.43, col_u, 1)
 
-    # Baris 3 Kanal (Servo + IR + Tombol)
+    # Baris Status Antrian FIFO
+    kode_aktif = status_ard.get("aktif", 0)
+    antrian = status_ard.get("antrian", [])
+    if kode_aktif in NAMA_KODE:
+        teks_aktif = f"AKTIF: {kode_aktif} ({NAMA_KODE[kode_aktif]})"
+        col_aktif = WARNA_KUNING
+    else:
+        teks_aktif = "AKTIF: IDLE"
+        col_aktif = WARNA_PUTIH
+    teks_antri = "ANTRIAN FIFO: " + (
+        " -> ".join(f"{k}({NAMA_KODE.get(k, '?')[:3]})" for k in antrian) if antrian else "Kosong"
+    )
+    cv2.putText(frame, f"{teks_aktif} | {teks_antri}", (10, 68),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, col_aktif, 1)
+
+    # Baris 3 Kanal (1=Organik, 2=Anorganik, 3=Kertas)
     for idx in range(3):
-        y = 72 + idx * 20
-        kat_nama = NAMA_KANAL[idx + 1]
+        y = 92 + idx * 20
+        kode = idx + 1
+        kat_nama = NAMA_KODE[kode]
         st_servo = status_ard["st"][idx]
         ir_aktif = status_ard["ir"][idx] == 1
-        btn_aktif = status_ard["btn"][idx] == 1
 
         col_st = WARNA_PUTIH
         if st_servo == "MENUNGGU_IR":
@@ -595,35 +618,30 @@ def gambar_hud(frame, status_ard, terhubung, mode_aksi, fps, jumlah_kat, pesan_t
         elif st_servo == "TERTUNDA":
             col_st = WARNA_MERAH
 
-        teks_kanal = (
-            f"K{idx+1}({kat_nama[:5]}): {st_servo:<11} | "
-            f"IR:{'ADA' if ir_aktif else '---'} | "
-            f"BTN:{'TEKAN' if btn_aktif else '---'}"
-        )
-        cv2.putText(frame, teks_kanal, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.46, col_st, 1)
+        teks_kanal = f"Kode {kode} ({kat_nama:<9}): Servo={st_servo:<11} | IR{kode}={'ADA' if ir_aktif else '---'}"
+        cv2.putText(frame, teks_kanal, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col_st, 1)
 
-    # Event terakhir di kanan panel atas
     if event_list:
-        cv2.putText(frame, f"Evt: {event_list[0]}", (435, 45),
+        cv2.putText(frame, f"Evt: {event_list[0]}", (430, 92),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, WARNA_ORANYE, 1)
 
-    # --- Panel bawah: Jumlah kategori, FPS, perintah terakhir ---
+    # --- Panel bawah ---
     overlay_b = frame.copy()
     cv2.rectangle(overlay_b, (0, tinggi - 68), (lebar, tinggi), WARNA_HITAM, -1)
-    cv2.addWeighted(overlay_b, 0.65, frame, 0.35, 0, frame)
+    cv2.addWeighted(overlay_b, 0.68, frame, 0.32, 0, frame)
 
-    cv2.putText(frame, f"Anorganik:{jumlah_kat['ANORGANIK']}", (10, tinggi - 46),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.48, WARNA_ANORGANIK, 2)
-    cv2.putText(frame, f"Organik:{jumlah_kat['ORGANIK']}", (150, tinggi - 46),
+    cv2.putText(frame, f"1:Org({jumlah_kat['ORGANIK']})", (10, tinggi - 46),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, WARNA_ORGANIK, 2)
-    cv2.putText(frame, f"Kertas:{jumlah_kat['KERTAS']}", (275, tinggi - 46),
+    cv2.putText(frame, f"2:Anorg({jumlah_kat['ANORGANIK']})", (135, tinggi - 46),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, WARNA_ANORGANIK, 2)
+    cv2.putText(frame, f"3:Kertas({jumlah_kat['KERTAS']})", (280, tinggi - 46),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, WARNA_KERTAS, 2)
     cv2.putText(frame, f"FPS:{fps:.1f}", (lebar - 95, tinggi - 46),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, WARNA_KUNING, 2)
 
-    cv2.putText(frame, f"Aksi: {pesan_terakhir}", (10, tinggi - 25),
+    cv2.putText(frame, f"Status: {pesan_terakhir}", (10, tinggi - 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, WARNA_PUTIH, 1)
-    cv2.putText(frame, "q=Keluar  s=Screenshot  m=Mode(PILIH/GERAK)  1/2/3=TesKanal  b=Batal",
+    cv2.putText(frame, "q=Keluar  s=Screenshot  1/2/3=TesAntri(Org/Anorg/Kertas)  r=ResetAntrian",
                 (10, tinggi - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.38, WARNA_KUNING, 1)
 
 
@@ -632,25 +650,22 @@ def gambar_hud(frame, status_ard, terhubung, mode_aksi, fps, jumlah_kat, pesan_t
 # ============================================================
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Deteksi YOLOv5 + Komunikasi Serial Arduino Mega (sketch_dec17a)"
+        description="Deteksi YOLOv5 + Antrian FIFO Arduino Mega (1=Organik, 2=Anorganik, 3=Kertas)"
     )
     parser.add_argument("--port", default=PORT_SERIAL, help="Port serial Arduino (misal /dev/ttyACM0)")
     parser.add_argument("--headless", action="store_true", help="Jalankan tanpa jendela OpenCV (SSH/CLI)")
-    parser.add_argument("--mode", choices=["PILIH", "GERAK"], default=MODE_AKSI_AWAL,
-                        help="PILIH=tunggu sensor IR, GERAK=langsung gerakkan servo")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     headless = args.headless or (sys.platform.startswith("linux") and not os.environ.get("DISPLAY"))
-    mode_aksi = args.mode
 
-    print("=" * 64)
-    print("  SISTEM DETEKSI SAMPAH + KOMUNIKASI ARDUINO MEGA <-> RPi 4")
-    print("  Kanal 1: ANORGANIK | Kanal 2: ORGANIK | Kanal 3: KERTAS")
-    print(f"  Mode Aksi: {mode_aksi} | Headless: {headless}")
-    print("=" * 64)
+    print("=" * 66)
+    print("  SISTEM DETEKSI SAMPAH + ANTRIAN FIFO ARDUINO MEGA <-> RPi 4")
+    print("  Kode 1: ORGANIK | Kode 2: ANORGANIK | Kode 3: KERTAS")
+    print(f"  Headless: {headless}")
+    print("=" * 66)
 
     pencatat = PencatatLog(FILE_LOG_CSV)
     arduino = ArduinoKomunikasi(port=args.port, baudrate=BAUD_RATE, pencatat=pencatat)
@@ -675,8 +690,10 @@ def main():
 
     kandidat_kategori = None
     jumlah_beruntun = 0
-    waktu_kirim_terakhir = {1: 0.0, 2: 0.0, 3: 0.0}
-    pesan_terakhir = "Menunggu deteksi..."
+    frame_kosong = 0
+    sudah_kirim_item = False
+    waktu_kirim_terakhir = 0.0
+    pesan_terakhir = "Memeriksa sensor ultrasonik..."
 
     print("[SISTEM] ✓ Siap berjalan! Tekan Ctrl+C atau 'q' untuk berhenti.")
 
@@ -694,53 +711,73 @@ def main():
                 hitung_frame = 0
                 waktu_fps = sekarang
 
+            status_ard = arduino.ambil_status()
+            sistem_aman = (status_ard["aman"] == 1 and status_ard["relay"] == 1)
+
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             hasil = model(frame_rgb, size=UKURAN_INFERENSI)
             daftar_objek, jumlah_kat = proses_hasil_deteksi(frame, hasil, gambar=not headless)
 
-            objek_utama = pilih_objek_terbaik(daftar_objek)
-            if objek_utama is not None:
-                kat = objek_utama["kategori"]
-                if kat == kandidat_kategori:
-                    jumlah_beruntun += 1
-                else:
-                    kandidat_kategori = kat
-                    jumlah_beruntun = 1
+            if not sistem_aman:
+                # Jika ada halangan di HC-SR04, hentikan pengiriman deteksi dan reset tracker
+                kandidat_kategori = None
+                jumlah_beruntun = 0
+                frame_kosong = 0
+                sudah_kirim_item = False
+                pesan_terakhir = (
+                    "Konveyor BERHENTI (sensor ultrasonik mendeteksi halangan)"
+                    if arduino.terhubung
+                    else "Menunggu koneksi Arduino..."
+                )
+            else:
+                objek_utama = pilih_objek_terbaik(daftar_objek)
+                if objek_utama is not None:
+                    frame_kosong = 0
+                    kat = objek_utama["kategori"]
+                    if kat != kandidat_kategori:
+                        kandidat_kategori = kat
+                        jumlah_beruntun = 1
+                        sudah_kirim_item = False
+                    else:
+                        jumlah_beruntun += 1
 
-                if jumlah_beruntun >= FRAME_KONFIRMASI:
-                    kanal_tujuan = KATEGORI_KE_KANAL[kat]
-                    if sekarang - waktu_kirim_terakhir[kanal_tujuan] >= COOLDOWN_PERINTAH_DETIK:
-                        berhasil, info = arduino.kirim_aksi_kanal(
-                            kanal=kanal_tujuan,
-                            mode=mode_aksi,
+                    boleh_kirim_ulang = (
+                        not sudah_kirim_item
+                        or (sekarang - waktu_kirim_terakhir >= COOLDOWN_ITEM_SAMA_DETIK)
+                    )
+                    if jumlah_beruntun >= FRAME_KONFIRMASI and boleh_kirim_ulang:
+                        kode_tujuan = KATEGORI_KE_KODE[kat]
+                        berhasil, info = arduino.kirim_kode_deteksi(
+                            kode=kode_tujuan,
                             label=objek_utama["label"],
                             kategori=kat,
                             confidence=objek_utama["confidence"],
                             sumber="DETEKSI_RPI",
                         )
                         if berhasil:
-                            waktu_kirim_terakhir[kanal_tujuan] = sekarang
-                            pesan_terakhir = f"{info} [{kat}]"
+                            sudah_kirim_item = True
+                            waktu_kirim_terakhir = sekarang
+                            pesan_terakhir = f"Masuk antrian: {info}"
                         else:
-                            pesan_terakhir = f"Tunda K{kanal_tujuan}: {info}"
-            else:
-                kandidat_kategori = None
-                jumlah_beruntun = 0
-
-            status_ard = arduino.ambil_status()
+                            pesan_terakhir = f"Gagal kirim: {info}"
+                else:
+                    frame_kosong += 1
+                    if frame_kosong >= FRAME_KOSONG_RESET:
+                        kandidat_kategori = None
+                        jumlah_beruntun = 0
+                        sudah_kirim_item = False
 
             if not headless:
                 gambar_hud(
                     frame,
                     status_ard,
                     arduino.terhubung,
-                    mode_aksi,
                     fps,
                     jumlah_kat,
                     pesan_terakhir,
                     arduino.ambil_event_terakhir(),
                 )
-                cv2.imshow("Deteksi Sampah & Kontrol Arduino Mega", frame)
+                cv2.imshow("Deteksi Sampah FIFO & Kontrol Arduino Mega", frame)
                 tombol = cv2.waitKey(1) & 0xFF
 
                 if tombol in (ord("q"), ord("Q")):
@@ -750,32 +787,25 @@ def main():
                     cv2.imwrite(os.path.join(DIR_SEKARANG, nama), frame)
                     pesan_terakhir = f"Screenshot: {nama}"
                     print(f"[SISTEM] {pesan_terakhir}")
-                elif tombol in (ord("m"), ord("M")):
-                    mode_aksi = "GERAK" if mode_aksi == "PILIH" else "PILIH"
-                    pesan_terakhir = f"Mode diubah ke {mode_aksi}"
-                    print(f"[SISTEM] {pesan_terakhir}")
                 elif tombol in (ord("1"), ord("2"), ord("3")):
                     k = int(chr(tombol))
-                    ok, info = arduino.kirim_aksi_kanal(
-                        kanal=k,
-                        mode=mode_aksi,
+                    ok, info = arduino.kirim_kode_deteksi(
+                        kode=k,
                         label="TES_MANUAL",
-                        kategori=NAMA_KANAL[k],
+                        kategori=NAMA_KODE[k],
                         confidence=1.0,
                         sumber="MANUAL_RPI",
                     )
-                    pesan_terakhir = f"Tes K{k}: {info}"
-                elif tombol in (ord("b"), ord("B")):
-                    for k in (1, 2, 3):
-                        arduino.kirim_perintah(f"BATAL:{k}")
-                    pesan_terakhir = "Kirim BATAL ke semua kanal"
+                    pesan_terakhir = f"Tes antri: {info}"
+                elif tombol in (ord("r"), ord("R"), ord("b"), ord("B")):
+                    arduino.kirim_perintah("RESET")
+                    pesan_terakhir = "Kirim RESET antrian FIFO"
 
     except KeyboardInterrupt:
         print("\n[SISTEM] Dihentikan oleh pengguna (Ctrl+C).")
     finally:
         print("[CLEANUP] Menutup kamera dan koneksi serial...")
-        for k in (1, 2, 3):
-            arduino.kirim_perintah(f"BATAL:{k}")
+        arduino.kirim_perintah("RESET")
         arduino.hentikan()
         kamera.release()
         if not headless:
