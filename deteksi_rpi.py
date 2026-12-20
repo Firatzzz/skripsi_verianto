@@ -94,7 +94,7 @@ JARAK_PENGAMAN_CM = 5.0          # Harus sesuai JARAK_DETEKSI di Arduino (5.0 cm
 
 # --- Serial Monitor di Shell Thonny ---
 TAMPILKAN_SERIAL_MONITOR = True      # True = tampilkan data sensor/aktuator di Shell Thonny
-INTERVAL_SERIAL_MONITOR_DETIK = 0.75 # Interval cetak berkala di Shell Thonny (detik)
+INTERVAL_SERIAL_MONITOR_DETIK = 1.0  # Interval cetak berkala di Shell Thonny (detik)
 TAMPILKAN_JSON_MENTAH = False        # True = ikut tampilkan baris JSON mentah dari Arduino
 
 # --- Pemetaan Kategori Sampah ke Kode Arduino ---
@@ -231,8 +231,7 @@ class ArduinoKomunikasi:
         self.terhubung = False
         self.port_aktif = "-"
         self.riwayat_event = deque(maxlen=6)
-        self._waktu_print_monitor = 0.0
-        self._kunci_monitor_terakhir = None
+        self._pesan_shell = deque(maxlen=40)
         self.status = {
             "aman": 0,
             "relay": 0,
@@ -308,50 +307,15 @@ class ArduinoKomunikasi:
                 self._ser = None
             self.terhubung = False
 
-    def _cetak_serial_monitor(self, snapshot, evt):
-        if not TAMPILKAN_SERIAL_MONITOR:
-            return
-
-        sekarang = time.time()
-        kunci = (
-            snapshot["aman"],
-            snapshot["relay"],
-            tuple(snapshot["ir"]),
-            tuple(snapshot["led"]),
-            tuple(snapshot["st"]),
-            snapshot["aktif"],
-            tuple(snapshot["antrian"]),
-        )
-        berubah = (kunci != self._kunci_monitor_terakhir) or bool(evt)
-        lewat_interval = (sekarang - self._waktu_print_monitor) >= INTERVAL_SERIAL_MONITOR_DETIK
-
-        if not (berubah or lewat_interval):
-            return
-
-        self._kunci_monitor_terakhir = kunci
-        self._waktu_print_monitor = sekarang
-
-        waktu_str = datetime.now().strftime("%H:%M:%S")
-        us_txt = ", ".join(
-            ">50" if x < 0 else (f"{x:.1f}!" if x <= JARAK_PENGAMAN_CM else f"{x:.1f}")
-            for x in snapshot["u"]
-        )
-        aman_txt = "YA" if snapshot["aman"] == 1 else "TIDAK(HALANGAN)"
-        relay_txt = "NYALA" if snapshot["relay"] == 1 else "MATI"
-        evt_txt = f" | EVT={evt}" if evt else ""
-
-        print(
-            f"[{waktu_str}] AMAN={aman_txt} | RELAY={relay_txt} | "
-            f"US=[{us_txt}]cm | LED={snapshot['led']} | IR={snapshot['ir']} | "
-            f"Aktif={snapshot['aktif']} | Antri={snapshot['antrian']} | "
-            f"Servo={snapshot['st']}{evt_txt}",
-            flush=True,
-        )
+    def ambil_pesan_shell(self):
+        """Mengambil pesan serial/event terbaru untuk dicetak aman dari main thread di Thonny."""
+        hasil = []
+        with self._lock_data:
+            while self._pesan_shell:
+                hasil.append(self._pesan_shell.popleft())
+        return hasil
 
     def _proses_baris_json(self, baris):
-        if TAMPILKAN_JSON_MENTAH:
-            print(f"[RAW] {baris}", flush=True)
-
         try:
             data = json.loads(baris)
         except json.JSONDecodeError:
@@ -359,6 +323,8 @@ class ArduinoKomunikasi:
 
         evt = str(data.get("evt", "")).strip()
         with self._lock_data:
+            if TAMPILKAN_JSON_MENTAH:
+                self._pesan_shell.append(f"[RAW] {baris}")
             self.status["aman"] = int(data.get("aman", 0))
             self.status["relay"] = int(data.get("relay", 0))
             if isinstance(data.get("u"), list) and len(data["u"]) == 3:
@@ -381,11 +347,11 @@ class ArduinoKomunikasi:
             self.status["terakhir_update"] = time.time()
             snapshot = self._salin_status_tanpa_lock()
 
-        self._cetak_serial_monitor(snapshot, evt)
-
         if evt:
             waktu_str = datetime.now().strftime("%H:%M:%S")
             self.riwayat_event.appendleft(f"{waktu_str} {evt}")
+            with self._lock_data:
+                self._pesan_shell.append(f"[{waktu_str}] [EVENT ARDUINO] {evt}")
             if self.pencatat:
                 self.pencatat.tulis(
                     sumber="EVENT_ARDUINO",
@@ -411,12 +377,14 @@ class ArduinoKomunikasi:
                     if baris.startswith("{") and baris.endswith("}"):
                         self._proses_baris_json(baris)
                     else:
-                        print(f"[SERIAL MSG] {baris}", flush=True)
+                        with self._lock_data:
+                            self._pesan_shell.append(f"[SERIAL MSG] {baris}")
                 else:
                     time.sleep(0.02)
 
             except serial.SerialException as e:
-                print(f"[SERIAL] ✗ Koneksi terputus: {e}")
+                with self._lock_data:
+                    self._pesan_shell.append(f"[SERIAL] ✗ Koneksi terputus: {e}")
                 with self._lock_serial:
                     try:
                         if self._ser:
@@ -705,6 +673,66 @@ def gambar_hud(frame, status_ard, terhubung, fps, jumlah_kat, pesan_terakhir, ev
                 (10, tinggi - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.37, WARNA_KUNING, 1)
 
 
+def cetak_serial_monitor_thonny(arduino, status_ard, objek_utama, state_monitor):
+    """Mencetak pembacaan sensor & status aktuator dari main thread agar pasti tampil di Shell Thonny."""
+    if not TAMPILKAN_SERIAL_MONITOR:
+        return
+
+    for pesan in arduino.ambil_pesan_shell():
+        print(pesan, flush=True)
+
+    sekarang = time.time()
+    if not arduino.terhubung:
+        if sekarang - state_monitor["waktu"] >= 3.0:
+            state_monitor["waktu"] = sekarang
+            print("[MONITOR] Arduino OFFLINE (cek kabel USB / port / pastikan Serial Monitor Arduino IDE ditutup)", flush=True)
+        return
+
+    if status_ard["terakhir_update"] == 0.0:
+        if sekarang - state_monitor["waktu"] >= 2.0:
+            state_monitor["waktu"] = sekarang
+            print(f"[MONITOR] Terhubung ke {arduino.port_aktif}, menunggu data JSON dari Arduino...", flush=True)
+        return
+
+    kunci = (
+        status_ard["aman"],
+        status_ard["relay"],
+        tuple(status_ard["ir"]),
+        tuple(status_ard["led"]),
+        tuple(status_ard["st"]),
+        status_ard["aktif"],
+        tuple(status_ard["antrian"]),
+    )
+    berubah = (kunci != state_monitor["kunci"])
+    lewat_interval = (sekarang - state_monitor["waktu"]) >= INTERVAL_SERIAL_MONITOR_DETIK
+    if not (berubah or lewat_interval):
+        return
+
+    state_monitor["kunci"] = kunci
+    state_monitor["waktu"] = sekarang
+
+    waktu_str = datetime.now().strftime("%H:%M:%S")
+    us_txt = " ".join(
+        f"US{i+1}=" + (">50cm" if x < 0 else (f"{x:.1f}cm!" if x <= JARAK_PENGAMAN_CM else f"{x:.1f}cm"))
+        for i, x in enumerate(status_ard["u"])
+    )
+    aman_txt = "YA" if status_ard["aman"] == 1 else "TIDAK(HALANGAN)"
+    relay_txt = "NYALA" if status_ard["relay"] == 1 else "MATI"
+    aktif = status_ard["aktif"]
+    aktif_txt = f"{aktif}({NAMA_KODE[aktif]})" if aktif in NAMA_KODE else "0(IDLE)"
+    kam_txt = (
+        f"{objek_utama['label']}({objek_utama['confidence']:.0%}, Kode {KATEGORI_KE_KODE[objek_utama['kategori']]})"
+        if objek_utama is not None
+        else "-"
+    )
+
+    print(
+        f"[{waktu_str}] AMAN={aman_txt} | RELAY={relay_txt} | {us_txt} | LED={status_ard['led']} | IR={status_ard['ir']}\n"
+        f"           Aktif={aktif_txt} | Antrian={status_ard['antrian']} | Servo={status_ard['st']} | Kamera={kam_txt}",
+        flush=True,
+    )
+
+
 # ============================================================
 # PROGRAM UTAMA
 # ============================================================
@@ -754,8 +782,9 @@ def main():
     sudah_kirim_item = False
     waktu_kirim_terakhir = 0.0
     pesan_terakhir = "Memeriksa sensor ultrasonik..."
+    state_monitor = {"waktu": 0.0, "kunci": None}
 
-    print("[SISTEM] ✓ Siap berjalan! Tekan Ctrl+C atau 'q' untuk berhenti.")
+    print("[SISTEM] ✓ Siap berjalan! Tekan Ctrl+C atau 'q' untuk berhenti.", flush=True)
 
     try:
         while True:
@@ -777,6 +806,9 @@ def main():
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             hasil = model(frame_rgb, size=UKURAN_INFERENSI)
             daftar_objek, jumlah_kat = proses_hasil_deteksi(frame, hasil, gambar=not headless)
+            objek_utama = pilih_objek_terbaik(daftar_objek)
+
+            cetak_serial_monitor_thonny(arduino, status_ard, objek_utama, state_monitor)
 
             if not sistem_aman:
                 # Jika ada halangan di HC-SR04, hentikan pengiriman deteksi dan reset tracker
@@ -790,7 +822,6 @@ def main():
                     else "Menunggu koneksi Arduino..."
                 )
             else:
-                objek_utama = pilih_objek_terbaik(daftar_objek)
                 if objek_utama is not None:
                     frame_kosong = 0
                     kat = objek_utama["kategori"]
